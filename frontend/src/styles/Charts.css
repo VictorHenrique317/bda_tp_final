@@ -1,0 +1,17 @@
+/* Chart Styles */
+.timeline-chart, .sentiment-chart {
+  height: 300px;
+  position: relative;
+}
+
+.no-data {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: #666;
+  font-style: italic;
+}
+
+
+

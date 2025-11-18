@@ -1,25 +1,12 @@
-<template>
-  <div id="app">
-    <nav class="navbar">
-      <div class="nav-container">
-        <h1 class="nav-title">WhatsApp Chat Visualizer</h1>
-        <router-link to="/" class="nav-link">Upload</router-link>
-      </div>
-    </nav>
-    
-    <main class="main-content">
-      <router-view />
-    </main>
-  </div>
-</template>
+/* Import component styles */
+@import './ChatUpload.css';
+@import './ChatDashboard.css';
+@import './Charts.css';
+@import './ClusterView.css';
+@import './MessageList.css';
 
-<script>
-export default {
-  name: 'App'
-}
-</script>
 
-<style>
+/* Global Styles */
 * {
   margin: 0;
   padding: 0;
@@ -73,7 +60,3 @@ body {
   margin: 0 auto;
   padding: 2rem 1rem;
 }
-</style>
-
-
-
