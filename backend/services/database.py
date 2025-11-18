@@ -366,6 +366,18 @@ class DatabaseService:
         finally:
             conn.close()
 
+    def clear_messages_for_group(self, chat_id):
+        """Apaga todas mensagens de um chat/grupo específico"""
+        conn = self._connect()
+        cursor = conn.cursor()
+        try:
+            cursor.execute('DELETE FROM messages WHERE chat_id = ?', (chat_id,))
+            cursor.execute('DELETE FROM message_embeddings WHERE id IN (SELECT id FROM messages WHERE chat_id = ?)', (chat_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     db = DatabaseService()
     
