@@ -1,6 +1,10 @@
-Flask
-Flask-CORS
-sentence-transformers
-scikit-learn
+flask
+flask-cors
+gunicorn
+numpy
+sentence_transformers
 umap-learn
+scikit-learn
+vaderSentiment
 sqlite-vec
+pysqlite3-binary

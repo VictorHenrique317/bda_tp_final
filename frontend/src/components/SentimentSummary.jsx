@@ -1,18 +1,41 @@
 import React, { useEffect, useState } from "react";
+import { chatAPI } from "../services/api"; // sua API para buscar mensagens
 
-const SentimentSummary = ({ messages }) => {
+const POLLING_INTERVAL = 5 * 60 * 1000;
+
+const SentimentSummary = ({ chatId }) => {
+  const [messages, setMessages] = useState([]);
   const [summary, setSummary] = useState(null);
 
+  // Função para buscar mensagens do backend
+  const fetchMessages = async () => {
+    try {
+      const msgs = await chatAPI.getMessages(chatId);
+      setMessages(msgs);
+    } catch (err) {
+      console.error("Failed to fetch messages:", err);
+    }
+  };
+
+  // Polling automático
+  useEffect(() => {
+    fetchMessages();
+    const interval = setInterval(fetchMessages, POLLING_INTERVAL);
+    return () => clearInterval(interval);
+  }, [chatId]);
+
+  // Calcular resumo de sentimentos
   useEffect(() => {
     if (!messages || messages.length === 0) {
       setSummary(null);
       return;
     }
 
-    // Filter messages that have sentiment and a sender/person field
     const messagesWithSentiment = messages.filter(
       (msg) =>
-        msg.sentiment !== null && msg.sentiment !== undefined && msg.sender
+        msg.sentiment !== null &&
+        msg.sentiment !== undefined &&
+        msg.sender
     );
 
     if (messagesWithSentiment.length === 0) {
@@ -20,30 +43,20 @@ const SentimentSummary = ({ messages }) => {
       return;
     }
 
-    // Group by sender/person
     const personGroups = {};
-
     messagesWithSentiment.forEach((msg) => {
-      const person = msg.sender; // or msg.userName / msg.author depending on your data
-      if (!personGroups[person]) {
-        personGroups[person] = [];
-      }
+      const person = msg.sender;
+      if (!personGroups[person]) personGroups[person] = [];
       personGroups[person].push(msg.sentiment);
     });
 
-    // Calculate averages
     const personAverages = Object.entries(personGroups).map(
       ([person, sentiments]) => {
-        const avg =
-          sentiments.reduce((sum, s) => sum + s, 0) / sentiments.length;
+        const avg = sentiments.reduce((sum, s) => sum + s, 0) / sentiments.length;
         return { person, average: avg };
       }
     );
 
-    // Calculate global average
-    const globalAverage = personAverages.reduce((sum, s) => sum + s, 0);
-
-    // Find highest and lowest
     const highest = personAverages.reduce((max, p) =>
       p.average > max.average ? p : max
     );

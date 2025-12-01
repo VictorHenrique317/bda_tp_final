@@ -1,37 +1,37 @@
 from flask import Blueprint, request, jsonify
 from services.database import DatabaseService
-from datetime import datetime
-import re
 from services.language_processing import LanguageProcessingService
+from utils.parser import parse_whatsapp_chat
+import uuid
+from services.background import get_background_processor
 
-language_processing_service = LanguageProcessingService()
 messages_bp = Blueprint('messages', __name__)
-db_service = DatabaseService()
+db = DatabaseService()
+lp = LanguageProcessingService()
+bg = get_background_processor()
 
 @messages_bp.route('/chats', methods=['GET'])
 def get_chats():
-    """Get list of all chats"""
     try:
-        chats = db_service.get_chats()
+        chats = db.get_chats()
         return jsonify(chats)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 @messages_bp.route('/<chat_id>', methods=['GET'])
 def get_messages(chat_id):
-    """Get messages for a specific chat"""
     try:
         limit = request.args.get('limit', type=int)
-        messages = db_service.get_messages(chat_id, limit)
+        since = request.args.get('since')
+        messages = db.get_messages(chat_id, limit=limit, since=since)
         return jsonify(messages)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 @messages_bp.route('/<chat_id>/stats', methods=['GET'])
 def get_chat_stats(chat_id):
-    """Get aggregated statistics for a chat"""
     try:
-        stats = db_service.get_chat_stats(chat_id)
+        stats = db.get_chat_stats(chat_id)
         return jsonify(stats)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -41,54 +41,32 @@ def upload_chat():
     try:
         if 'file' not in request.files:
             return jsonify({'error': 'No file provided'}), 400
-        
         file = request.files['file']
         if file.filename == '':
             return jsonify({'error': 'No file selected'}), 400
-        
-        # Read and parse WhatsApp chat file
         content = file.read().decode('utf-8')
-        messages = parse_whatsapp_chat(content)
-        
-        processed_data = language_processing_service.process_chat_data(messages)
-        # Store in database
-        chat_id = f"chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        db_service.store_messages(chat_id, processed_data)
-        
-        return jsonify({
-            'success': True,
-            'chat_id': chat_id,
-            'message_count': len(messages)
-        })
-    
+        parsed = parse_whatsapp_chat(content)
+
+        # create chat id
+        chat_id = f"chat_{uuid.uuid4().hex[:12]}"
+        db.create_chat(chat_id, name=f"Chat {chat_id}")
+
+        # build processed input
+        to_process = []
+        for m in parsed:
+            mkey = str(uuid.uuid4())
+            to_process.append({'message_key': mkey, 'timestamp': m['timestamp'], 'sender': m['sender'], 'message': m['message']})
+
+        # process: compute embeddings, sentiment, clusters (initial)
+        processed = lp.process_chat_data(to_process)
+
+        # store all messages + embeddings
+        db.store_messages(chat_id, processed)
+
+        # Optionally enqueue per-message clustering updates via background (we already stored embeddings)
+        for p in processed:
+            bg.enqueue_message_for_embedding(chat_id, p['message_key'], p['message'])
+
+        return jsonify({'success': True, 'chat_id': chat_id, 'message_count': len(parsed)})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
-
-
-def parse_whatsapp_chat(content):
-    """Parse WhatsApp chat export format"""
-    messages = []
-    lines = content.split('\n')
-    
-    # WhatsApp format: [DD/MM/YYYY, HH:MM:SS] Sender: Message
-    pattern = r'\[(\d{2}/\d{2}/\d{4}), (\d{2}:\d{2}:\d{2})\] ([^:]+): (.+)'
-    
-    for line in lines:
-        match = re.match(pattern, line)
-        if match:
-            date_str, time_str, sender, message = match.groups()
-            
-            # Parse datetime
-            datetime_str = f"{date_str} {time_str}"
-            try:
-                timestamp = datetime.strptime(datetime_str, '%d/%m/%Y %H:%M:%S')
-            except ValueError:
-                continue
-            
-            messages.append({
-                'timestamp': timestamp.isoformat(),
-                'sender': sender.strip(),
-                'message': message.strip()
-            })
-    
-    return messages

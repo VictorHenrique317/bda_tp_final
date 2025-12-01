@@ -4,7 +4,7 @@ const API_BASE_URL = "/api";
 
 const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 30000, // 30 seconds for file processing
+  timeout: 30000, // 30 segundos para processamento de arquivos
 });
 
 export const chatAPI = {
@@ -32,6 +32,21 @@ export const chatAPI = {
     const params = limit ? { limit } : {};
     const response = await api.get(`/messages/${chatId}`, { params });
     return response.data;
+  },
+
+  // Poll messages every intervalMs milliseconds
+  pollMessages: (chatId, callback, intervalMs = 60 * 5 * 1000) => {
+    let interval = setInterval(async () => {
+      try {
+        const messages = await chatAPI.getMessages(chatId);
+        callback(messages);
+      } catch (err) {
+        console.error("Failed to poll messages:", err);
+      }
+    }, intervalMs);
+
+    // Return a function to stop polling
+    return () => clearInterval(interval);
   },
 
   // Get chat statistics
@@ -64,7 +79,3 @@ export const chatAPI = {
 };
 
 export default api;
-
-
-
-

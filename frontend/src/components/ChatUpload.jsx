@@ -16,6 +16,18 @@ const ChatUpload = () => {
     loadRecentChats()
   }, [])
 
+  // ==========================
+  // POLLING - update recent chats every 5 minutes
+  // ==========================
+  useEffect(() => {
+    const interval = setInterval(() => {
+      console.log("Polling recent chats...");
+      loadRecentChats()
+    }, 300_000) // 5 minutes
+
+    return () => clearInterval(interval)
+  }, [])
+
   const triggerFileInput = () => {
     fileInputRef.current?.click()
   }
@@ -33,7 +45,7 @@ const ChatUpload = () => {
   const handleDrop = (e) => {
     e.preventDefault()
     setIsDragOver(false)
-    // Prefer DataTransferItemList when available for better type checks
+
     const dt = e.dataTransfer
     if (dt?.items && dt.items.length > 0) {
       const item = Array.from(dt.items).find(it => it.kind === 'file')
@@ -43,18 +55,15 @@ const ChatUpload = () => {
         return
       }
     }
-    // Fallback to files list
-    const files = dt?.files
-    if (files && files.length > 0) {
-      uploadFile(files[0])
+
+    if (dt?.files && dt.files.length > 0) {
+      uploadFile(dt.files[0])
     }
   }
 
   const handleFileSelect = (e) => {
     const file = e.target.files[0]
-    if (file) {
-      uploadFile(file)
-    }
+    if (file) uploadFile(file)
   }
 
   const uploadFile = async (file) => {
@@ -70,8 +79,9 @@ const ChatUpload = () => {
     try {
       const result = await chatAPI.uploadChat(file)
       setSuccess(result)
-      // Reset input so selecting the same file again will trigger onChange
+
       if (fileInputRef.current) fileInputRef.current.value = ''
+
       await loadRecentChats()
     } catch (error) {
       setError(error.response?.data?.error || 'Upload failed')
@@ -104,7 +114,7 @@ const ChatUpload = () => {
         <p className="upload-description">
           Upload a WhatsApp chat export file (.txt) to analyze and visualize your conversations.
         </p>
-        
+
         <div 
           className={`upload-area ${isDragOver ? 'drag-over' : ''} ${isUploading ? 'uploading' : ''}`}
           onDragOver={handleDragOver}
@@ -127,7 +137,7 @@ const ChatUpload = () => {
             </div>
           )}
         </div>
-        
+
         <input 
           ref={fileInputRef}
           type="file"
@@ -135,13 +145,11 @@ const ChatUpload = () => {
           onChange={handleFileSelect}
           style={{ display: 'none' }}
         />
-        
+
         {error && (
-          <div className="error-message">
-            {error}
-          </div>
+          <div className="error-message">{error}</div>
         )}
-        
+
         {success && (
           <div className="success-message">
             <p>✅ Chat uploaded successfully!</p>
@@ -155,7 +163,7 @@ const ChatUpload = () => {
           </div>
         )}
       </div>
-      
+
       {recentChats.length > 0 && (
         <div className="recent-chats">
           <h3>Recent Chats</h3>
@@ -180,4 +188,4 @@ const ChatUpload = () => {
   )
 }
 
-export default ChatUpload
+export default ChatUpload;

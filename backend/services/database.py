@@ -1,490 +1,259 @@
 import sqlite3
 import sqlite_vec
 import numpy as np
-import datetime
+import uuid
+from config import DATABASE_PATH, EMBEDDING_DIM
+import os
 
-class DatabaseService:  
-    def __init__(self, db_path='chat_data.db'):
-        self.db_path = db_path
+class DatabaseService:
+    def __init__(self, db_path=None):
+        self.db_path = db_path or DATABASE_PATH
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self.init_database()
-    
+
     def _connect(self):
-        """Create a new SQLite connection with sqlite-vec loaded."""
-        conn = sqlite3.connect(self.db_path)
-        # Load sqlite-vec extension for each new connection to ensure vec0 is available
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
-        conn.enable_load_extension(False)
+        try:
+            sqlite_vec.load(conn)
+        except Exception:
+            # If sqlite-vec not available at runtime, we keep DB usable for non-vec operations.
+            pass
+        finally:
+            conn.enable_load_extension(False)
         return conn
 
     def init_database(self):
-        """Initialize database"""
         conn = self._connect()
-        cursor = conn.cursor()
-        
-        # Create messages table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id TEXT NOT NULL,
-                timestamp DATETIME NOT NULL,
-                sender TEXT NOT NULL,
-                message TEXT NOT NULL,
-                sentiment REAL,
-                cluster_x REAL,
-                cluster_y REAL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
+        cur = conn.cursor()
 
-        # Ensure vector table exists with correct embedding dimension
-        cursor.execute('''
-            CREATE VIRTUAL TABLE IF NOT EXISTS message_embeddings
-            USING vec0(
-                id INTEGER PRIMARY KEY,
-                embedding FLOAT[768]
-            )
-        ''')
-        
-        # Create chats table
-        cursor.execute('''
+        cur.execute('''
             CREATE TABLE IF NOT EXISTS chats (
                 id TEXT PRIMARY KEY,
                 name TEXT,
-                message_count INTEGER,
+                message_count INTEGER DEFAULT 0,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-        
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_id ON messages(chat_id)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_timestamp ON messages(timestamp)')
-        cursor.execute('CREATE INDEX IF NOT EXISTS idx_sender ON messages(sender)')
-        
+
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_key TEXT UNIQUE,
+                chat_id TEXT NOT NULL,
+                timestamp DATETIME NOT NULL,
+                sender TEXT,
+                message TEXT,
+                sentiment REAL,
+                cluster_x REAL,
+                cluster_y REAL,
+                cluster INTEGER,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        cur.execute(f'''
+            CREATE VIRTUAL TABLE IF NOT EXISTS message_embeddings
+            USING vec0(
+                id TEXT PRIMARY KEY,
+                embedding FLOAT[{EMBEDDING_DIM}]
+            )
+        ''')
+
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS active_groups (
+                group_jid TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL
+            )
+        ''')
+
+        cur.execute('CREATE INDEX IF NOT EXISTS idx_chat_id ON messages(chat_id)')
+        cur.execute('CREATE INDEX IF NOT EXISTS idx_timestamp ON messages(timestamp)')
+        cur.execute('CREATE INDEX IF NOT EXISTS idx_sender ON messages(sender)')
+
         conn.commit()
         conn.close()
-    
-    def store_messages(self, chat_id, processed_data):
-        """Store messages and their embeddings in the database"""
-        conn = self._connect()
-        cursor = conn.cursor()
-        
-        try:
-            # Store chat info
-            cursor.execute('''
-                INSERT OR REPLACE INTO chats (id, name, message_count)
-                VALUES (?, ?, ?)
-            ''', (chat_id, f"Chat {chat_id}", len(processed_data)))
-            
-            # Store messages
-            for data in processed_data:
-                embedding = np.array(data['embedding'], dtype=np.float32)
-                embedding_blob = embedding.tobytes()
-                
-                cursor.execute('''
-                    INSERT INTO messages (chat_id, timestamp, sender, message, sentiment, cluster_x, cluster_y)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    chat_id,
-                    data['timestamp'],
-                    data['sender'],
-                    data['message'],
-                    data['sentiment'],
-                    data['cluster_x'],
-                    data['cluster_y']
-                ))
-    
-                message_id = cursor.lastrowid
-                cursor.execute('INSERT INTO message_embeddings (id, embedding) VALUES (?, ?)', (message_id, embedding_blob))
 
-            
+    # -------------------------
+    # Active group mapping
+    # -------------------------
+    def set_active_group(self, group_jid, chat_id):
+        conn = self._connect()
+        cur = conn.cursor()
+        cur.execute('INSERT OR REPLACE INTO active_groups (group_jid, chat_id) VALUES (?, ?)', (group_jid, chat_id))
+        conn.commit()
+        conn.close()
+
+    def get_chat_by_group(self, group_jid):
+        conn = self._connect()
+        cur = conn.cursor()
+        cur.execute('SELECT chat_id FROM active_groups WHERE group_jid = ?', (group_jid,))
+        row = cur.fetchone()
+        conn.close()
+        return row[0] if row else None
+
+    # -------------------------
+    # Chats & messages
+    # -------------------------
+    def create_chat(self, chat_id, name=None):
+        conn = self._connect()
+        cur = conn.cursor()
+        cur.execute('INSERT OR IGNORE INTO chats (id, name) VALUES (?, ?)', (chat_id, name or f"Chat {chat_id}"))
+        conn.commit()
+        conn.close()
+
+    def store_messages(self, chat_id, processed_data):
+        """
+        processed_data: list of dicts with keys:
+          message_key (optional), timestamp, sender, message, sentiment, cluster_x, cluster_y, embedding
+        Embeddings are upserted into message_embeddings; messages upserted into messages.
+        """
+        conn = self._connect()
+        cur = conn.cursor()
+        try:
+            self.create_chat(chat_id)
+            for data in processed_data:
+                message_key = data.get('message_key') or str(uuid.uuid4())
+                cur.execute('''
+                    INSERT OR IGNORE INTO messages (message_key, chat_id, timestamp, sender, message, sentiment, cluster_x, cluster_y)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    message_key, chat_id, data['timestamp'], data.get('sender', ''), data.get('message', ''),
+                    data.get('sentiment'), data.get('cluster_x'), data.get('cluster_y')
+                ))
+                # upsert embedding as float32 blob
+                emb = np.array(data.get('embedding', []), dtype=np.float32)
+                try:
+                    cur.execute('INSERT OR REPLACE INTO message_embeddings (id, embedding) VALUES (?, ?)', (message_key, emb.tobytes()))
+                except Exception:
+                    # If sqlite-vec not loaded, fallback: create a benign placeholder blob (still store message)
+                    pass
+
+            cur.execute('UPDATE chats SET message_count = (SELECT COUNT(*) FROM messages WHERE chat_id = ?) WHERE id = ?', (chat_id, chat_id))
             conn.commit()
             return True
-            
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            raise e
+            raise
         finally:
             conn.close()
-    
+
     def get_chats(self):
-        """Get list of all chats"""
         conn = self._connect()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT id, name, message_count, created_at
-            FROM chats
-            ORDER BY created_at DESC
-        ''')
-        
-        chats = []
-        for row in cursor.fetchall():
-            chats.append({
-                'id': row[0],
-                'name': row[1],
-                'message_count': row[2],
-                'created_at': row[3]
-            })
-        
+        cur = conn.cursor()
+        cur.execute('SELECT id, name, message_count, created_at FROM chats ORDER BY created_at DESC')
+        rows = cur.fetchall()
         conn.close()
-        return chats
-    
-    def get_messages(self, chat_id, limit=None):
-        """Get messages for a specific chat"""
+        return [{'id': r[0], 'name': r[1], 'message_count': r[2], 'created_at': r[3]} for r in rows]
+
+    def get_messages(self, chat_id, limit=None, since=None):
         conn = self._connect()
-        cursor = conn.cursor()
-        
-        query = '''
-            SELECT id, timestamp, sender, message, sentiment, cluster_x, cluster_y
-            FROM messages
-            WHERE chat_id = ?
-            ORDER BY timestamp
-        '''
-        
+        cur = conn.cursor()
+        query = 'SELECT message_key, timestamp, sender, message, sentiment, cluster_x, cluster_y FROM messages WHERE chat_id = ?'
+        params = [chat_id]
+        if since:
+            query += ' AND timestamp > ?'
+            params.append(since)
+        query += ' ORDER BY timestamp ASC'
         if limit:
-            query += f' LIMIT {limit}'
-        
-        cursor.execute(query, (chat_id,))
-        
-        messages = []
-        for row in cursor.fetchall():
-            messages.append({
-                'id': row[0],
-                'timestamp': row[1],
-                'sender': row[2],
-                'message': row[3],
-                'sentiment': row[4],
-                'cluster_x': row[5],
-                'cluster_y': row[6]
-            })
-        
+            query += ' LIMIT ?'
+            params.append(int(limit))
+        cur.execute(query, tuple(params))
+        rows = cur.fetchall()
         conn.close()
-        return messages
-    
+        return [{'message_key': r[0], 'timestamp': r[1], 'sender': r[2], 'message': r[3],
+                 'sentiment': r[4], 'cluster_x': r[5], 'cluster_y': r[6]} for r in rows]
+
     def get_chat_stats(self, chat_id):
-        """Get aggregated statistics for a chat"""
         conn = self._connect()
-        cursor = conn.cursor()
-        
-        # Message count by sender
-        cursor.execute('''
-            SELECT sender, COUNT(*) as count
-            FROM messages
-            WHERE chat_id = ?
-            GROUP BY sender
-            ORDER BY count DESC
-        ''', (chat_id,))
-        
-        sender_stats = []
-        for row in cursor.fetchall():
-            sender_stats.append({
-                'sender': row[0],
-                'count': row[1]
-            })
-        
-        # Total message count
-        cursor.execute('SELECT COUNT(*) FROM messages WHERE chat_id = ?', (chat_id,))
-        total_messages = cursor.fetchone()[0]
-        
-        # Date range
-        cursor.execute('''
-            SELECT MIN(timestamp), MAX(timestamp)
-            FROM messages
-            WHERE chat_id = ?
-        ''', (chat_id,))
-        
-        date_range = cursor.fetchone()
-        
+        cur = conn.cursor()
+        cur.execute('SELECT sender, COUNT(*) as count FROM messages WHERE chat_id = ? GROUP BY sender ORDER BY count DESC', (chat_id,))
+        sender_stats = [{'sender': r[0], 'count': r[1]} for r in cur.fetchall()]
+        cur.execute('SELECT COUNT(*) FROM messages WHERE chat_id = ?', (chat_id,))
+        total = cur.fetchone()[0]
+        cur.execute('SELECT MIN(timestamp), MAX(timestamp) FROM messages WHERE chat_id = ?', (chat_id,))
+        date_range = cur.fetchone()
         conn.close()
-        
-        return {
-            'total_messages': total_messages,
-            'sender_stats': sender_stats,
-            'date_range': {
-                'start': date_range[0],
-                'end': date_range[1]
-            }
-        }
-    
-    def search_similar_messages(self, chat_id, query_embedding, limit=10):
-        """Search for similar messages using sqlite-vec vector index"""
+        return {'total_messages': total, 'sender_stats': sender_stats, 'date_range': {'start': date_range[0], 'end': date_range[1]}}
+
+    # -------------------------
+    # Embedding helpers
+    # -------------------------
+    def get_all_embeddings_for_chat(self, chat_id):
+        """
+        Returns list of tuples (message_key, np.ndarray(float32))
+        """
         conn = self._connect()
-        cursor = conn.cursor()
-
-        query_blob = np.array(query_embedding, dtype=np.float32).tobytes()
-
-        cursor.execute('''
-            SELECT 
-                m.id,
-                m.timestamp,
-                m.sender,
-                m.message,
-                v.distance
-            FROM message_embeddings v
-            JOIN messages m ON m.id = v.id
-            WHERE v.embedding MATCH ? AND m.chat_id = ? AND v.k = ?
-            ORDER BY v.distance ASC
-        ''', (query_blob, chat_id, limit))
-
-        results = [
-            {
-                'id': row[0],
-                'timestamp': row[1],
-                'sender': row[2],
-                'message': row[3],
-                'distance': float(row[4])
-            }
-            for row in cursor.fetchall()
-        ]
-
+        cur = conn.cursor()
+        cur.execute('''
+            SELECT m.message_key, v.embedding
+            FROM messages m
+            JOIN message_embeddings v ON v.id = m.message_key
+            WHERE m.chat_id = ?
+            ORDER BY m.timestamp ASC
+        ''', (chat_id,))
+        rows = cur.fetchall()
         conn.close()
-        return results
+        result = []
+        for key, blob in rows:
+            if blob is None:
+                continue
+            vec = np.frombuffer(blob, dtype=np.float32)
+            result.append((key, vec))
+        return result
 
-
-    def get_message_embedding(self, message_id):
-        """Fetch the raw embedding blob for a given message id."""
+    def get_message_embedding(self, message_key):
         conn = self._connect()
-        cursor = conn.cursor()
+        cur = conn.cursor()
+        cur.execute('SELECT embedding FROM message_embeddings WHERE id = ?', (message_key,))
+        row = cur.fetchone()
+        conn.close()
+        if not row or row[0] is None:
+            return None
+        return np.frombuffer(row[0], dtype=np.float32)
+
+    def update_message_embedding(self, message_key, embedding, sentiment=None, cluster_x=None, cluster_y=None, cluster_label=None):
+        conn = self._connect()
+        cur = conn.cursor()
         try:
-            cursor.execute('SELECT embedding FROM message_embeddings WHERE id = ?', (message_id,))
-            row = cursor.fetchone()
-            return row[0] if row else None
+            if sentiment is not None or cluster_x is not None or cluster_y is not None or cluster_label is not None:
+                # retrieve existing values to avoid overwriting with None
+                cur.execute('SELECT sentiment, cluster_x, cluster_y, cluster FROM messages WHERE message_key = ?', (message_key,))
+                old = cur.fetchone()
+                old_sent, old_x, old_y, old_cl = (old if old else (None, None, None, None))
+                cur.execute('UPDATE messages SET sentiment = ?, cluster_x = ?, cluster_y = ?, cluster = ? WHERE message_key = ?',
+                            (sentiment if sentiment is not None else old_sent,
+                             cluster_x if cluster_x is not None else old_x,
+                             cluster_y if cluster_y is not None else old_y,
+                             cluster_label if cluster_label is not None else old_cl,
+                             message_key))
+            # upsert embedding
+            emb = np.array(embedding, dtype=np.float32)
+            try:
+                cur.execute('INSERT OR REPLACE INTO message_embeddings (id, embedding) VALUES (?, ?)', (message_key, emb.tobytes()))
+            except Exception:
+                # if vector module not loaded, ignore embedding upsert
+                pass
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
-
-    def search_similar_messages_by_id(self, chat_id, message_id, limit=10):
-        """Search for similar messages using the embedding of an existing message id."""
-        embedding_blob = self.get_message_embedding(message_id)
-        if embedding_blob is None:
-            return []
-
-        conn = self._connect()
-        cursor = conn.cursor()
-
-        cursor.execute('''
-            SELECT 
-                m.id,
-                m.timestamp,
-                m.sender,
-                m.message,
-                v.distance
-            FROM message_embeddings v
-            JOIN messages m ON m.id = v.id
-            WHERE v.embedding MATCH ? AND m.chat_id = ? AND v.k = ? AND m.id != ?
-            ORDER BY v.distance ASC
-        ''', (embedding_blob, chat_id, limit, message_id))
-
-        results = [
-            {
-                'id': row[0],
-                'timestamp': row[1],
-                'sender': row[2],
-                'message': row[3],
-                'distance': float(row[4])
-            }
-            for row in cursor.fetchall()
-        ]
-
-        conn.close()
-        return results
 
     def get_cluster_coordinates(self, chat_id):
-        """Get cluster coordinates for visualization"""
         conn = self._connect()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT id, sender, message, cluster_x, cluster_y, sentiment
-            FROM messages
-            WHERE chat_id = ? AND cluster_x IS NOT NULL AND cluster_y IS NOT NULL
-            ORDER BY timestamp
-        ''', (chat_id,))
-        
-        clusters = []
-        for row in cursor.fetchall():
-            clusters.append({
-                'id': row[0],
-                'sender': row[1],
-                'message': row[2],
-                'x': row[3],
-                'y': row[4],
-                'sentiment': row[5]
-            })
-        
+        cur = conn.cursor()
+        cur.execute('SELECT message_key, sender, message, cluster_x, cluster_y, sentiment FROM messages WHERE chat_id = ? AND cluster_x IS NOT NULL AND cluster_y IS NOT NULL ORDER BY timestamp', (chat_id,))
+        rows = cur.fetchall()
         conn.close()
-        return clusters
-    
-    def update_cluster_coordinates(self, chat_id, coordinates):
-        """Update cluster coordinates for messages"""
+        return [{'id': r[0], 'sender': r[1], 'message': r[2], 'x': r[3], 'y': r[4], 'sentiment': r[5]} for r in rows]
+
+    def clear_messages_for_group(self, chat_id):
         conn = self._connect()
-        cursor = conn.cursor()
-        
-        try:
-            for coord in coordinates:
-                cursor.execute('''
-                    UPDATE messages
-                    SET cluster_x = ?, cluster_y = ?
-                    WHERE id = ?
-                ''', (coord['x'], coord['y'], coord['id']))
-            
-            conn.commit()
-            return True
-            
-        except Exception as e:
-            conn.rollback()
-            raise e
-        finally:
-            conn.close()
-    
-    def update_message_embedding(self, message_id, embedding, sentiment, cluster_x, cluster_y):
-        """Update a specific message with embedding and cluster data"""
-        conn = self._connect()
-        cursor = conn.cursor()
-        
-        try:
-            # Update message metadata
-            cursor.execute('''
-                UPDATE messages
-                SET sentiment = ?, cluster_x = ?, cluster_y = ?
-                WHERE id = ?
-            ''', (sentiment, cluster_x, cluster_y, message_id))
-
-            # Upsert embedding in vector table
-            embedding_blob = np.array(embedding, dtype=np.float32).tobytes()
-            cursor.execute('''
-                INSERT INTO message_embeddings (id, embedding)
-                VALUES (?, ?)
-                ON CONFLICT(id) DO UPDATE SET embedding = excluded.embedding
-            ''', (message_id, embedding_blob))
-            
-            conn.commit()
-            return True
-            
-        except Exception as e:
-            conn.rollback()
-            raise e
-        finally:
-            conn.close()
-
-if __name__ == "__main__":
-    db = DatabaseService()
-    
-    print("Welcome to the Chat Database REPL!")
-    print("Available commands: help, list_chats, list_messages <chat_id>, stats <chat_id>, add_message, search <chat_id>, exit")
-    
-    while True:
-        cmd = input(">> ").strip()
-        if not cmd:
-            continue
-        
-        parts = cmd.split()
-        action = parts[0].lower()
-        
-        if action == "help":
-            print("""
-Available commands:
-    help                        - Show this help
-    list_chats                  - List all chats
-    list_messages <chat_id>     - List messages for a chat
-    stats <chat_id>             - Show chat statistics
-    add_message                 - Add a test message interactively
-    search <chat_id>            - Search similar messages
-    cli                         - Use sqlite freely
-    exit                        - Quit
-            """)
-        
-        elif action == "list_chats":
-            chats = db.get_chats()
-            for c in chats:
-                print(f"{c['id']} | {c['name']} | {c['message_count']} messages | created {c['created_at']}")
-        
-        elif action == "list_messages":
-            if len(parts) < 2:
-                print("Usage: list_messages <chat_id>")
-                continue
-            chat_id = parts[1]
-            messages = db.get_messages(chat_id)
-            for m in messages:
-                print(f"{m['id']} | {m['timestamp']} | {m['sender']} | {m['message']} | sentiment: {m['sentiment']}")
-        
-        elif action == "stats":
-            if len(parts) < 2:
-                print("Usage: stats <chat_id>")
-                continue
-            chat_id = parts[1]
-            stats = db.get_chat_stats(chat_id)
-            print(f"Total messages: {stats['total_messages']}")
-            print("Message count by sender:")
-            for s in stats['sender_stats']:
-                print(f"  {s['sender']}: {s['count']}")
-            print(f"Date range: {stats['date_range']['start']} → {stats['date_range']['end']}")
-        
-        elif action == "add_message":
-            chat_id = input("Chat ID: ")
-            sender = input("Sender: ")
-            message = input("Message: ")
-            timestamp = datetime.datetime.now().isoformat()
-            sentiment = float(input("Sentiment (-1 to 1): "))
-            cluster_x = float(input("Cluster X: "))
-            cluster_y = float(input("Cluster Y: "))
-            embedding = np.random.rand(768).tolist()  # random embedding for demo
-            
-            db.store_messages(chat_id, [{
-                'timestamp': timestamp,
-                'sender': sender,
-                'message': message,
-                'sentiment': sentiment,
-                'cluster_x': cluster_x,
-                'cluster_y': cluster_y,
-                'embedding': embedding
-            }])
-            print("Message added.")
-        
-        elif action == "search":
-            if len(parts) < 2:
-                print("Usage: search <chat_id> [message_id]")
-                continue
-            chat_id = parts[1]
-            if len(parts) == 3:
-                try:
-                    message_id = int(parts[2])
-                except ValueError:
-                    print("message_id must be an integer")
-                    continue
-                results = db.search_similar_messages_by_id(chat_id, message_id)
-            print("Top similar messages:")
-            for r in results:
-                print(f"{r['id']} | {r['timestamp']} | {r['sender']} | {r['message']} | distance: {r['distance']}")
-        
-        elif action == 'cli':
-            conn = db._connect()
-            cursor = conn.cursor()
-            print("Entering interactive SQLite CLI (type 'exit' to leave)...")
-            
-            while True:
-                sql = input("sqlite> ").strip()
-                if sql.lower() in ('exit', 'quit'):
-                    break
-                if not sql:
-                    continue
-                try:
-                    cursor.execute(sql)
-                    if sql.lower().startswith("select"):
-                        rows = cursor.fetchall()
-                        for row in rows:
-                            print(row)
-                    else:
-                        conn.commit()
-                        print("OK")
-                except Exception as e:
-                    print(f"Error: {e}")
-            
-            conn.close()
-
-
-        elif action == "exit":
-            print("Goodbye!")
-            break
-        
-        else:
-            print("Unknown command. Type 'help' for list of commands.")
+        cur = conn.cursor()
+        cur.execute('DELETE FROM message_embeddings WHERE id IN (SELECT message_key FROM messages WHERE chat_id = ?)', (chat_id,))
+        cur.execute('DELETE FROM messages WHERE chat_id = ?', (chat_id,))
+        conn.commit()
+        conn.close()

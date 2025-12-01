@@ -1,38 +1,47 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Chart, registerables } from "chart.js";
+import { chatAPI } from "../services/api"; // sua API para buscar mensagens
 
 Chart.register(...registerables);
 
-const SentimentTimelineChart = ({ messages }) => {
+const POLLING_INTERVAL = 5 * 60 * 1000;
+
+const SentimentTimelineChart = ({ chatId }) => {
   const chartRef = useRef(null);
   const chartInstanceRef = useRef(null);
+  const [messages, setMessages] = useState([]);
   const [chartData, setChartData] = useState(null);
 
-  useEffect(() => {
-    processData();
-  }, [messages]);
+  // Polling: busca mensagens do backend a cada intervalo
+  const fetchMessages = async () => {
+    try {
+      const msgs = await chatAPI.getMessages(chatId);
+      setMessages(msgs);
+    } catch (err) {
+      console.error("Failed to fetch messages:", err);
+    }
+  };
 
   useEffect(() => {
-    renderChart();
-    return () => {
-      if (chartInstanceRef.current) {
-        chartInstanceRef.current.destroy();
-      }
-    };
-  }, [chartData]);
+    fetchMessages();
+    const interval = setInterval(fetchMessages, POLLING_INTERVAL);
+    return () => clearInterval(interval);
+  }, [chatId]);
 
-  const processData = () => {
+  // Processa os dados para o gráfico
+  useEffect(() => {
     if (!messages || messages.length === 0) {
       setChartData(null);
       return;
     }
 
-    // Group messages by date and sender
     const sumSentiment = {};
     const countSentiment = {};
     const senders = new Set();
 
     messages.forEach((msg) => {
+      if (msg.sentiment === null || msg.sentiment === undefined) return;
+
       const date = new Date(msg.timestamp).toDateString();
       const sender = msg.sender;
 
@@ -48,16 +57,14 @@ const SentimentTimelineChart = ({ messages }) => {
         countSentiment[date][sender] = 0;
       }
 
-      countSentiment[date][sender]++;
       sumSentiment[date][sender] += msg.sentiment;
+      countSentiment[date][sender]++;
     });
 
-    // Sort dates
     const sortedDates = Object.keys(countSentiment).sort(
       (a, b) => new Date(a) - new Date(b)
     );
 
-    // Create datasets for each sender
     const datasets = Array.from(senders).map((sender, index) => {
       const colors = [
         "#075e54",
@@ -76,7 +83,7 @@ const SentimentTimelineChart = ({ messages }) => {
         label: sender,
         data: sortedDates.map(
           (date) =>
-            sumSentiment[date][sender] / countSentiment[date][sender] || 0
+            (sumSentiment[date][sender] / countSentiment[date][sender]) || 0
         ),
         backgroundColor: colors[index % colors.length] + "40",
         borderColor: colors[index % colors.length],
@@ -89,9 +96,10 @@ const SentimentTimelineChart = ({ messages }) => {
       labels: sortedDates,
       datasets: datasets,
     });
-  };
+  }, [messages]);
 
-  const renderChart = () => {
+  // Renderiza o gráfico
+  useEffect(() => {
     if (!chartData || !chartRef.current) return;
 
     if (chartInstanceRef.current) {
@@ -107,39 +115,17 @@ const SentimentTimelineChart = ({ messages }) => {
         responsive: true,
         maintainAspectRatio: false,
         plugins: {
-          title: {
-            display: false,
-          },
-          legend: {
-            position: "top",
-            labels: {
-              usePointStyle: true,
-              padding: 20,
-            },
-          },
+          title: { display: false },
+          legend: { position: "top", labels: { usePointStyle: true, padding: 20 } },
         },
         scales: {
-          x: {
-            title: {
-              display: true,
-              text: "Date",
-            },
-          },
-          y: {
-            title: {
-              display: true,
-              text: "Messages",
-            },
-            beginAtZero: true,
-          },
+          x: { title: { display: true, text: "Date" } },
+          y: { title: { display: true, text: "Average Sentiment" }, beginAtZero: true },
         },
-        interaction: {
-          intersect: false,
-          mode: "index",
-        },
+        interaction: { intersect: false, mode: "index" },
       },
     });
-  };
+  }, [chartData]);
 
   return (
     <div className="timeline-chart">
